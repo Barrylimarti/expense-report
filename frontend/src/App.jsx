@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback } from 'react'
-import { API, clearAuth, getToken } from './api'
+import { API, clearAuth, getToken, swStatus, swFriends, swGroups, swSetOwnUser } from './api'
 import LoginPage from './components/LoginPage'
 import ExpenseForm from './components/ExpenseForm'
 import ExpenseTable from './components/ExpenseTable'
 import DailySummary from './components/DailySummary'
 import MonthlySummary from './components/MonthlySummary'
+import SplitwiseSettings from './components/SplitwiseSettings'
 
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -32,6 +33,21 @@ function App() {
   const [loading, setLoading] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [toast, setToast] = useState(null)
+  const [darkMode, setDarkMode] = useState(() => {
+    const stored = localStorage.getItem('expense_dark_mode')
+    return stored ? stored === 'true' : globalThis.matchMedia('(prefers-color-scheme: dark)').matches
+  })
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = darkMode ? 'dark' : 'light'
+    localStorage.setItem('expense_dark_mode', darkMode)
+  }, [darkMode])
+
+  // ── Splitwise state ────────────────────────────────────────────────────────
+  const [swConnStatus, setSwConnStatus] = useState(null)   // null | { connected, splitwise_user }
+  const [swFriendsList, setSwFriendsList] = useState([])
+  const [swGroupsList, setSwGroupsList] = useState([])
+  const [showSwSettings, setShowSwSettings] = useState(false)
 
   // ── Check existing session on mount ───────────────────────────────────────
   useEffect(() => {
@@ -106,6 +122,74 @@ function App() {
   }, [auth, selectedYear, selectedMonth])
 
   useEffect(() => { fetchAll() }, [fetchAll])
+
+  // ── Splitwise: load status and data on login ───────────────────────────────
+  const fetchSwData = useCallback(async (token) => {
+    try {
+      const res = await swStatus(token)
+      if (!res.ok) return
+      const status = await res.json()
+      setSwConnStatus(status)
+      if (status.connected) {
+        const [fRes, gRes] = await Promise.all([swFriends(token), swGroups(token)])
+        if (fRes.ok) setSwFriendsList(await fRes.json())
+        if (gRes.ok) setSwGroupsList(await gRes.json())
+      }
+    } catch { /* silently fail */ }
+  }, [])
+
+  useEffect(() => {
+    if (auth?.token) fetchSwData(auth.token)
+  }, [auth, fetchSwData])
+
+  // ── Handle OAuth redirect params (?sw_connected=true or ?sw_error=...) ────
+  useEffect(() => {
+    if (!auth) return
+    const params = new URLSearchParams(window.location.search)
+    if (params.has('sw_connected')) {
+      showToast('Splitwise connected!', 'success')
+      fetchSwData(auth.token)
+      setShowSwSettings(true)
+      // Clean URL without triggering a reload
+      window.history.replaceState({}, '', window.location.pathname)
+    } else if (params.has('sw_error')) {
+      const reason = params.get('sw_error') || 'unknown'
+      const detail = params.get('sw_detail') || ''
+      const messages = {
+        access_denied: 'Splitwise authorization was denied.',
+        invalid_state: 'OAuth state mismatch — please try again.',
+        state_expired: 'Authorization timed out — please try again.',
+        token_exchange_failed: `Token exchange failed${detail ? ` (HTTP ${detail})` : ''} — check backend terminal for details.`,
+        missing_params: 'Incomplete OAuth response from Splitwise.',
+        no_access_token: 'Splitwise returned no access token — check backend terminal.',
+      }
+      showToast(messages[reason] || `Splitwise error: ${reason}${detail ? ` (${detail})` : ''}`, 'error')
+      setShowSwSettings(true)
+      window.history.replaceState({}, '', window.location.pathname)
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth])
+
+  const handleSwStatusChange = (newStatus) => {
+    setSwConnStatus(newStatus)
+    if (newStatus.connected && auth?.token) {
+      Promise.all([swFriends(auth.token), swGroups(auth.token)]).then(async ([fRes, gRes]) => {
+        if (fRes.ok) setSwFriendsList(await fRes.json())
+        if (gRes.ok) setSwGroupsList(await gRes.json())
+      })
+    } else {
+      setSwFriendsList([])
+      setSwGroupsList([])
+    }
+  }
+
+  const handleSwSetOwnUser = async (ownUserId) => {
+    if (!auth?.token) return
+    const res = await swSetOwnUser(auth.token, ownUserId)
+    if (res.ok) {
+      setSwConnStatus(prev => prev ? { ...prev, own_user_id: ownUserId } : prev)
+    }
+  }
 
   // ── Handlers ───────────────────────────────────────────────────────────────
   const handleAddExpense = async (expense) => {
@@ -218,6 +302,14 @@ function App() {
             {exporting ? '⏳ Exporting…' : '📊 Export Excel'}
           </button>
 
+          <button
+            className="btn-dark-toggle"
+            onClick={() => setDarkMode(d => !d)}
+            title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+          >
+            {darkMode ? '☀️' : '🌙'}
+          </button>
+
           {/* User pill */}
           <div className="user-pill">
             <span className="user-avatar">{initials}</span>
@@ -237,7 +329,30 @@ function App() {
             onAdd={handleAddExpense}
             selectedYear={selectedYear}
             selectedMonth={selectedMonth}
+            swConnected={swConnStatus?.connected ?? false}
+            swFriends={swFriendsList}
+            swGroups={swGroupsList}
+            swSplitwiseUserId={swConnStatus?.own_user_id ?? swConnStatus?.splitwise_user?.id ?? null}
           />
+
+          <div className="sw-sidebar-section">
+            <button
+              className="btn-sw-toggle"
+              onClick={() => setShowSwSettings(s => !s)}
+            >
+              <span className="sw-logo-badge">SW</span>
+              Splitwise {swConnStatus?.connected ? '✓ Connected' : '— Not connected'}
+            </button>
+            {showSwSettings && (
+              <SplitwiseSettings
+                token={auth.token}
+                swStatus={swConnStatus}
+                swFriends={swFriendsList}
+                onStatusChange={handleSwStatusChange}
+                onSetOwnUser={handleSwSetOwnUser}
+              />
+            )}
+          </div>
         </aside>
 
         <main className="main-content">

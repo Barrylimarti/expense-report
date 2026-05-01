@@ -24,3 +24,36 @@ export async function apiFetch(path, options = {}, token) {
   }
   return fetch(`${API}${path}`, { ...options, headers })
 }
+
+// ── Splitwise helpers ──────────────────────────────────────────────────────
+
+export async function swOAuthConfig() {
+  return fetch(`${API}/splitwise/oauth/config`)
+}
+
+export async function swGetOAuthUrl(token) {
+  return apiFetch('/splitwise/oauth/authorize-url', { method: 'POST' }, token)
+}
+
+export async function swStatus(token) {
+  return apiFetch('/splitwise/status', {}, token)
+}
+
+export async function swDisconnect(token) {
+  return apiFetch('/splitwise/connect', { method: 'DELETE' }, token)
+}
+
+export async function swFriends(token) {
+  return apiFetch('/splitwise/friends', {}, token)
+}
+
+export async function swGroups(token) {
+  return apiFetch('/splitwise/groups', {}, token)
+}
+
+export async function swSetOwnUser(token, ownUserId) {
+  return apiFetch('/splitwise/set-own-user', {
+    method: 'POST',
+    body: JSON.stringify({ own_user_id: ownUserId }),
+  }, token)
+}

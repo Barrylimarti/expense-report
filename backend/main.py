@@ -1,8 +1,8 @@
 from fastapi import FastAPI, HTTPException, Query, BackgroundTasks, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, List
 from datetime import datetime, timedelta
 from openpyxl.utils import get_column_letter
 import sqlite3
@@ -13,6 +13,11 @@ import os
 import hashlib
 import secrets
 import re
+import httpx
+from urllib.parse import urlencode
+from dotenv import load_dotenv
+
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
 
 app = FastAPI(title="Expense Report Generator")
 
@@ -25,8 +30,17 @@ app.add_middleware(
 )
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "expenses.db")
-EXPENSE_TYPES = ["Grocery", "Travel", "Food", "Dineout", "Shopping", "Extra", "Investment"]
+EXPENSE_TYPES = ["Grocery", "Travel", "Food", "Dineout", "Shopping", "Extra", "Investment", "Bills"]
 SESSION_DAYS = 7
+SPLITWISE_BASE = "https://secure.splitwise.com/api/v3.0"
+
+# ── Splitwise OAuth 2.0 config ─────────────────────────────────────────────
+SPLITWISE_CLIENT_ID = os.getenv("SPLITWISE_CLIENT_ID", "")
+SPLITWISE_CLIENT_SECRET = os.getenv("SPLITWISE_CLIENT_SECRET", "")
+SPLITWISE_AUTHORIZE_URL = "https://secure.splitwise.com/oauth/authorize"
+SPLITWISE_TOKEN_URL = "https://secure.splitwise.com/oauth/token"
+SPLITWISE_REDIRECT_URI = os.getenv("SPLITWISE_REDIRECT_URI", "http://localhost:8000/splitwise/oauth/callback")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
 
 
 def get_db():
@@ -44,6 +58,7 @@ def init_db():
             username TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
             salt TEXT NOT NULL,
+            splitwise_api_key TEXT,
             created_at TEXT DEFAULT (datetime('now'))
         )
     """)
@@ -69,6 +84,7 @@ def init_db():
             personal_amount REAL NOT NULL,
             amount_to_receive REAL NOT NULL,
             description TEXT,
+            splitwise_expense_id INTEGER,
             created_at TEXT DEFAULT (datetime('now')),
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         )
@@ -77,6 +93,22 @@ def init_db():
     cols = {r[1] for r in conn.execute("PRAGMA table_info(expenses)").fetchall()}
     if "user_id" not in cols:
         conn.execute("ALTER TABLE expenses ADD COLUMN user_id INTEGER")
+    if "splitwise_expense_id" not in cols:
+        conn.execute("ALTER TABLE expenses ADD COLUMN splitwise_expense_id INTEGER")
+
+    user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "splitwise_api_key" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN splitwise_api_key TEXT")
+    if "splitwise_own_user_id" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN splitwise_own_user_id INTEGER")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS oauth_states (
+            state TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            expires_at TEXT NOT NULL
+        )
+    """)
 
     conn.commit()
     conn.close()
@@ -129,17 +161,371 @@ class AuthRequest(BaseModel):
     password: str
 
 
+class SplitwiseKeyRequest(BaseModel):
+    api_key: str
+
+
+class SplitwiseOwnUserRequest(BaseModel):
+    own_user_id: Optional[int] = None
+
+
+class SplitwiseShareItem(BaseModel):
+    user_id: Optional[int] = None
+    email: Optional[str] = None
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    paid_share: str   # decimal string e.g. "25.00"
+    owed_share: str   # decimal string e.g. "12.50"
+
+
 class ExpenseCreate(BaseModel):
     date: str
     amount: float
     type: str
     split_count: int = 1
+    personal_share: Optional[float] = None  # when set, overrides amount/split_count for personal_amount
     description: Optional[str] = None
+    # Splitwise optional fields
+    splitwise_sync: bool = False
+    splitwise_group_id: Optional[int] = None
+    splitwise_split_equally: bool = False
+    splitwise_shares: Optional[List[SplitwiseShareItem]] = None
+
+
+def _get_splitwise_key(user_id: int) -> Optional[str]:
+    conn = get_db()
+    row = conn.execute(
+        "SELECT splitwise_api_key FROM users WHERE id = ?", (user_id,)
+    ).fetchone()
+    conn.close()
+    return row["splitwise_api_key"] if row else None
+
+
+async def _splitwise_request(method: str, path: str, api_key: str, json_body: Optional[dict] = None, params: Optional[dict] = None):
+    """Make an authenticated request to the Splitwise API."""
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    url = f"{SPLITWISE_BASE}{path}"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        if method == "GET":
+            resp = await client.get(url, headers=headers, params=params)
+        elif method == "POST":
+            resp = await client.post(url, headers=headers, json=json_body)
+        else:
+            raise ValueError(f"Unsupported method: {method}")
+    return resp
 
 
 @app.get("/")
 def root():
     return {"status": "ok", "message": "Expense Report API"}
+
+
+# ── Splitwise integration ──────────────────────────────────────────────────
+
+# ── OAuth 2.0 ──────────────────────────────────────────────────────────────
+
+@app.get("/splitwise/oauth/config")
+def splitwise_oauth_config():
+    """Return whether Splitwise OAuth is configured on this server."""
+    return {"oauth_enabled": bool(SPLITWISE_CLIENT_ID and SPLITWISE_CLIENT_SECRET)}
+
+
+@app.get("/splitwise/debug")
+def splitwise_debug():
+    """Debug endpoint — shows current Splitwise config (secret redacted)."""
+    return {
+        "client_id": SPLITWISE_CLIENT_ID or "(empty — SPLITWISE_CLIENT_ID not set)",
+        "client_secret_set": bool(SPLITWISE_CLIENT_SECRET),
+        "redirect_uri": SPLITWISE_REDIRECT_URI,
+        "frontend_url": FRONTEND_URL,
+        "authorize_url": SPLITWISE_AUTHORIZE_URL,
+        "token_url": SPLITWISE_TOKEN_URL,
+        "env_file_path": os.path.join(os.path.dirname(__file__), ".env"),
+        "env_file_exists": os.path.isfile(os.path.join(os.path.dirname(__file__), ".env")),
+    }
+
+
+@app.post("/splitwise/oauth/authorize-url")
+async def splitwise_oauth_authorize_url(user_id: int = Depends(get_current_user)):
+    """
+    Generate and return the Splitwise OAuth authorization URL.
+    Stores a short-lived state token linked to the current user to prevent CSRF.
+    """
+    if not SPLITWISE_CLIENT_ID or not SPLITWISE_CLIENT_SECRET:
+        raise HTTPException(503, "Splitwise OAuth is not configured on this server. "
+                                 "Set SPLITWISE_CLIENT_ID and SPLITWISE_CLIENT_SECRET env vars.")
+
+    state = secrets.token_urlsafe(32)
+    expires_at = (datetime.utcnow() + timedelta(minutes=10)).isoformat()
+
+    conn = get_db()
+    # Purge expired states
+    conn.execute("DELETE FROM oauth_states WHERE expires_at < ?", (datetime.utcnow().isoformat(),))
+    conn.execute(
+        "INSERT INTO oauth_states (state, user_id, expires_at) VALUES (?, ?, ?)",
+        (state, user_id, expires_at),
+    )
+    conn.commit()
+    conn.close()
+
+    params = {
+        "client_id": SPLITWISE_CLIENT_ID,
+        "redirect_uri": SPLITWISE_REDIRECT_URI,
+        "response_type": "code",
+        "state": state,
+    }
+    url = f"{SPLITWISE_AUTHORIZE_URL}?{urlencode(params)}"
+
+    return {"url": url}
+
+
+@app.get("/splitwise/oauth/callback")
+async def splitwise_oauth_callback(
+    code: Optional[str] = Query(None),
+    state: Optional[str] = Query(None),
+    error: Optional[str] = Query(None),
+):
+    """
+    Handles the redirect from Splitwise after the user authorizes.
+    Exchanges the authorization code for an access token and saves it.
+    Redirects the browser back to the frontend.
+    """
+    print(f"[SW callback] received — code={bool(code)} state={bool(state)} error={error}")
+
+    def redirect_error(reason: str, detail: str = "") -> RedirectResponse:
+        url = f"{FRONTEND_URL}?sw_error={reason}"
+        if detail:
+            url += f"&sw_detail={detail}"
+        print(f"[SW callback] redirecting with error: {reason} ({detail})")
+        return RedirectResponse(url=url, status_code=302)
+
+    if error:
+        return redirect_error(error)
+
+    if not code or not state:
+        return redirect_error("missing_params")
+
+    # Validate state (CSRF protection)
+    conn = get_db()
+    row = conn.execute(
+        "SELECT user_id, expires_at FROM oauth_states WHERE state = ?", (state,)
+    ).fetchone()
+    print(f"[SW callback] state lookup — found={row is not None}")
+
+    if not row:
+        conn.close()
+        return redirect_error("invalid_state")
+
+    if datetime.fromisoformat(row["expires_at"]) < datetime.utcnow():
+        conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+        conn.commit()
+        conn.close()
+        return redirect_error("state_expired")
+
+    user_id = row["user_id"]
+    print(f"[SW callback] state valid — user_id={user_id}")
+    # Consume the state so it can't be replayed
+    conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+    conn.commit()
+    conn.close()
+
+    # Exchange authorization code for access token
+    # Splitwise requires client_id and client_secret as POST body params (not HTTP Basic Auth)
+    print(f"[SW callback] exchanging code — client_id={SPLITWISE_CLIENT_ID!r} redirect_uri={SPLITWISE_REDIRECT_URI!r}")
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            token_resp = await client.post(
+                SPLITWISE_TOKEN_URL,
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": SPLITWISE_REDIRECT_URI,
+                    "client_id": SPLITWISE_CLIENT_ID,
+                    "client_secret": SPLITWISE_CLIENT_SECRET,
+                },
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+            )
+        print(f"[SW callback] token endpoint → {token_resp.status_code}: {token_resp.text[:300]}")
+        if not token_resp.is_success:
+            return redirect_error("token_exchange_failed", str(token_resp.status_code))
+        token_data = token_resp.json()
+    except Exception as exc:
+        print(f"[SW callback] token exchange exception: {exc}")
+        return redirect_error("token_exchange_failed", "exception")
+
+    access_token = token_data.get("access_token")
+    print(f"[SW callback] access_token present={bool(access_token)}")
+    if not access_token:
+        return redirect_error("no_access_token")
+
+    # Persist the access token (reuses the existing splitwise_api_key column)
+    conn = get_db()
+    conn.execute(
+        "UPDATE users SET splitwise_api_key = ? WHERE id = ?", (access_token, user_id)
+    )
+    conn.commit()
+    conn.close()
+    print(f"[SW callback] token saved for user_id={user_id} — redirecting to frontend")
+
+    return RedirectResponse(url=f"{FRONTEND_URL}?sw_connected=true", status_code=302)
+
+
+@app.post("/splitwise/connect")
+async def splitwise_connect(body: SplitwiseKeyRequest, user_id: int = Depends(get_current_user)):
+    """Save and verify a Splitwise API key for the current user."""
+    api_key = body.api_key.strip()
+    if not api_key:
+        raise HTTPException(400, "api_key is required")
+    # Verify the key by calling Splitwise
+    try:
+        resp = await _splitwise_request("GET", "/get_current_user", api_key)
+    except httpx.RequestError as e:
+        raise HTTPException(502, f"Could not reach Splitwise: {e}")
+    if resp.status_code == 401:
+        raise HTTPException(401, "Invalid Splitwise API key")
+    if not resp.is_success:
+        raise HTTPException(502, f"Splitwise returned {resp.status_code}")
+    sw_user = resp.json().get("user", {})
+    # Persist
+    conn = get_db()
+    conn.execute("UPDATE users SET splitwise_api_key = ? WHERE id = ?", (api_key, user_id))
+    conn.commit()
+    conn.close()
+    return {
+        "connected": True,
+        "splitwise_user": {
+            "id": sw_user.get("id"),
+            "first_name": sw_user.get("first_name"),
+            "last_name": sw_user.get("last_name"),
+            "email": sw_user.get("email"),
+        },
+    }
+
+
+@app.delete("/splitwise/connect")
+def splitwise_disconnect(user_id: int = Depends(get_current_user)):
+    """Remove Splitwise API key for the current user."""
+    conn = get_db()
+    conn.execute("UPDATE users SET splitwise_api_key = NULL WHERE id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+    return {"connected": False}
+
+
+@app.get("/splitwise/status")
+async def splitwise_status(user_id: int = Depends(get_current_user)):
+    """Return Splitwise connection status and current user info."""
+    api_key = _get_splitwise_key(user_id)
+    if not api_key:
+        return {"connected": False}
+
+    conn = get_db()
+    user_row = conn.execute(
+        "SELECT splitwise_own_user_id FROM users WHERE id = ?", (user_id,)
+    ).fetchone()
+    own_user_id = user_row["splitwise_own_user_id"] if user_row else None
+    conn.close()
+
+    try:
+        resp = await _splitwise_request("GET", "/get_current_user", api_key)
+    except httpx.RequestError:
+        return {"connected": False, "error": "unreachable"}
+    if not resp.is_success:
+        return {"connected": False}
+    sw_user = resp.json().get("user", {})
+    return {
+        "connected": True,
+        "own_user_id": own_user_id,
+        "splitwise_user": {
+            "id": sw_user.get("id"),
+            "first_name": sw_user.get("first_name"),
+            "last_name": sw_user.get("last_name"),
+            "email": sw_user.get("email"),
+        },
+    }
+
+
+@app.post("/splitwise/set-own-user")
+def splitwise_set_own_user(
+    body: SplitwiseOwnUserRequest,
+    user_id: int = Depends(get_current_user),
+):
+    """Store which Splitwise user ID corresponds to this website user (the payer identity)."""
+    conn = get_db()
+    conn.execute(
+        "UPDATE users SET splitwise_own_user_id = ? WHERE id = ?",
+        (body.own_user_id, user_id),
+    )
+    conn.commit()
+    conn.close()
+    return {"own_user_id": body.own_user_id}
+
+
+@app.get("/splitwise/friends")
+async def splitwise_friends(user_id: int = Depends(get_current_user)):
+    """Proxy: list current user's Splitwise friends."""
+    api_key = _get_splitwise_key(user_id)
+    if not api_key:
+        raise HTTPException(400, "Splitwise is not connected")
+    try:
+        resp = await _splitwise_request("GET", "/get_friends", api_key)
+    except httpx.RequestError as e:
+        raise HTTPException(502, f"Could not reach Splitwise: {e}")
+    if resp.status_code == 401:
+        raise HTTPException(401, "Splitwise API key is invalid or expired")
+    if not resp.is_success:
+        raise HTTPException(502, f"Splitwise returned {resp.status_code}")
+    friends = resp.json().get("friends", [])
+    return [
+        {
+            "id": f.get("id"),
+            "first_name": f.get("first_name"),
+            "last_name": f.get("last_name"),
+            "email": f.get("email"),
+        }
+        for f in friends
+    ]
+
+
+@app.get("/splitwise/groups")
+async def splitwise_groups(user_id: int = Depends(get_current_user)):
+    """Proxy: list current user's Splitwise groups."""
+    api_key = _get_splitwise_key(user_id)
+    if not api_key:
+        raise HTTPException(400, "Splitwise is not connected")
+    try:
+        resp = await _splitwise_request("GET", "/get_groups", api_key)
+    except httpx.RequestError as e:
+        raise HTTPException(502, f"Could not reach Splitwise: {e}")
+    if resp.status_code == 401:
+        raise HTTPException(401, "Splitwise API key is invalid or expired")
+    if not resp.is_success:
+        raise HTTPException(502, f"Splitwise returned {resp.status_code}")
+    groups = resp.json().get("groups", [])
+    # Filter out the non-group (id=0) and return relevant fields
+    return [
+        {
+            "id": g.get("id"),
+            "name": g.get("name"),
+            "members": [
+                {
+                    "id": m.get("id"),
+                    "first_name": m.get("first_name"),
+                    "last_name": m.get("last_name"),
+                    "email": m.get("email"),
+                }
+                for m in (g.get("members") or [])
+            ],
+        }
+        for g in groups
+        if g.get("id") != 0
+    ]
 
 
 @app.post("/auth/register", status_code=201)
@@ -421,7 +807,7 @@ def get_expenses(
 
 
 @app.post("/expenses", status_code=201)
-def create_expense(expense: ExpenseCreate, user_id: int = Depends(get_current_user)):
+async def create_expense(expense: ExpenseCreate, user_id: int = Depends(get_current_user)):
     if expense.type not in EXPENSE_TYPES:
         raise HTTPException(400, f"type must be one of: {', '.join(EXPENSE_TYPES)}")
     if expense.amount <= 0:
@@ -434,21 +820,103 @@ def create_expense(expense: ExpenseCreate, user_id: int = Depends(get_current_us
         raise HTTPException(400, "date must be in YYYY-MM-DD format")
 
     split = 1 if expense.type == "Investment" else expense.split_count
-    personal_amount = round(expense.amount / split, 2)
+    if expense.personal_share is not None and expense.type != "Investment":
+        personal_amount = round(expense.personal_share, 2)
+    else:
+        personal_amount = round(expense.amount / split, 2)
     amount_to_receive = round(expense.amount - personal_amount, 2)
+
+    # ── Optional Splitwise sync ────────────────────────────────────────────
+    splitwise_expense_id = None
+    if expense.splitwise_sync:
+        api_key = _get_splitwise_key(user_id)
+        if not api_key:
+            raise HTTPException(400, "Splitwise is not connected. Save your API key first.")
+
+        description = expense.description or expense.type
+        cost_str = f"{expense.amount:.2f}"
+        date_iso = f"{expense.date}T00:00:00Z"
+
+        if expense.splitwise_split_equally and expense.splitwise_group_id:
+            # Equal group split
+            sw_payload = {
+                "cost": cost_str,
+                "description": description,
+                "date": date_iso,
+                "group_id": expense.splitwise_group_id,
+                "split_equally": True,
+                "currency_code": "INR",
+            }
+        elif expense.splitwise_shares:
+            # Manual shares split
+            sw_payload = {
+                "cost": cost_str,
+                "description": description,
+                "date": date_iso,
+                "currency_code": "INR",
+            }
+            if expense.splitwise_group_id:
+                sw_payload["group_id"] = expense.splitwise_group_id
+
+            # Resolve current user's Splitwise ID for any share that has user_id=None
+            sw_current_user_id = None
+            if any(s.user_id is None for s in expense.splitwise_shares):
+                try:
+                    me_resp = await _splitwise_request("GET", "/get_current_user", api_key)
+                    if me_resp.is_success:
+                        sw_current_user_id = me_resp.json().get("user", {}).get("id")
+                except Exception:
+                    pass
+
+            for idx, share in enumerate(expense.splitwise_shares):
+                uid = share.user_id if share.user_id is not None else sw_current_user_id
+                if uid:
+                    sw_payload[f"users__{idx}__user_id"] = uid
+                elif share.email:
+                    sw_payload[f"users__{idx}__email"] = share.email
+                    if share.first_name:
+                        sw_payload[f"users__{idx}__first_name"] = share.first_name
+                    if share.last_name:
+                        sw_payload[f"users__{idx}__last_name"] = share.last_name
+                sw_payload[f"users__{idx}__paid_share"] = share.paid_share
+                sw_payload[f"users__{idx}__owed_share"] = share.owed_share
+        else:
+            raise HTTPException(400, "splitwise_sync requires either splitwise_split_equally+group_id or splitwise_shares")
+
+        try:
+            resp = await _splitwise_request("POST", "/create_expense", api_key, json_body=sw_payload)
+        except httpx.RequestError as e:
+            raise HTTPException(502, f"Could not reach Splitwise: {e}")
+
+        if resp.status_code == 401:
+            raise HTTPException(401, "Splitwise API key is invalid or expired")
+        if not resp.is_success:
+            raise HTTPException(502, f"Splitwise returned {resp.status_code}: {resp.text}")
+
+        sw_data = resp.json()
+        sw_errors = sw_data.get("errors", {})
+        if sw_errors and (isinstance(sw_errors, dict) and sw_errors) or (isinstance(sw_errors, list) and sw_errors):
+            raise HTTPException(422, f"Splitwise rejected the expense: {sw_errors}")
+
+        sw_expenses = sw_data.get("expenses", [])
+        if sw_expenses:
+            splitwise_expense_id = sw_expenses[0].get("id")
 
     conn = get_db()
     cur = conn.execute(
         """INSERT INTO expenses
-           (user_id, date, amount, type, split_count, personal_amount, amount_to_receive, description)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+           (user_id, date, amount, type, split_count, personal_amount, amount_to_receive, description, splitwise_expense_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (user_id, expense.date, expense.amount, expense.type, split,
-         personal_amount, amount_to_receive, expense.description),
+         personal_amount, amount_to_receive, expense.description, splitwise_expense_id),
     )
     conn.commit()
     row = conn.execute("SELECT * FROM expenses WHERE id = ?", (cur.lastrowid,)).fetchone()
     conn.close()
-    return dict(row)
+    result = dict(row)
+    if splitwise_expense_id:
+        result["splitwise_synced"] = True
+    return result
 
 
 @app.delete("/expenses/{expense_id}")

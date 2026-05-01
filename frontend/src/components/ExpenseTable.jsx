@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react'
 
-const EXPENSE_TYPES = ['Grocery', 'Travel', 'Food', 'Dineout', 'Shopping', 'Extra', 'Investment']
+const EXPENSE_TYPES = ['Grocery', 'Travel', 'Food', 'Dineout', 'Shopping', 'Extra', 'Investment', 'Bills']
 
 function typeBadge(type) {
   return `badge badge-${type.toLowerCase()}`
@@ -75,7 +75,8 @@ export default function ExpenseTable({ expenses, onDelete }) {
   const totalAmt      = filtered.reduce((s, e) => s + e.amount, 0)
   const totalPersonal = filtered.reduce((s, e) => s + e.personal_amount, 0)
   const totalReceive  = filtered.reduce((s, e) => s + e.amount_to_receive, 0)
-  const investTotal   = filtered.filter(e => e.type === 'Investment').reduce((s, e) => s + e.amount, 0)
+  const investTotal   = filtered.filter(e => e.type === 'Investment').reduce((s, e) => s + e.personal_amount, 0)
+  const spendTotal    = totalPersonal - investTotal
 
   const allEmpty = expenses.length === 0
   const filteredEmpty = filtered.length === 0
@@ -161,6 +162,11 @@ export default function ExpenseTable({ expenses, onDelete }) {
           <div className="stat-label">My Actual Expense</div>
           <div className="stat-value">₹{totalPersonal.toFixed(2)}</div>
           <div className="stat-sub">After splits</div>
+        </div>
+        <div className="stat-card orange">
+          <div className="stat-label">Spend</div>
+          <div className="stat-value">₹{spendTotal.toFixed(2)}</div>
+          <div className="stat-sub">Excl. investments</div>
         </div>
         <div className="stat-card blue">
           <div className="stat-label">To Receive Back</div>
