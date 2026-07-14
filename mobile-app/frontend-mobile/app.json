@@ -1,0 +1,38 @@
+{
+  "expo": {
+    "name": "Expense Report",
+    "slug": "expense-report-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "scheme": "expensemobile",
+    "splash": {
+      "resizeMode": "contain",
+      "backgroundColor": "#0A1020"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.yourcompany.expensereport",
+      "buildNumber": "1",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSPhotoLibraryAddUsageDescription": "Used to save exported expense reports to your device when you choose to share them.",
+        "NSDocumentsFolderUsageDescription": "Used to export monthly Excel reports."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#0A1020"
+      },
+      "package": "com.yourcompany.expensereport"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "YOUR_EAS_PROJECT_ID"
+      }
+    },
+    "plugins": [
+      "@react-native-community/datetimepicker"
+    ]
+  }
+}

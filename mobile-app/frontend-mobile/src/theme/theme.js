@@ -1,0 +1,31 @@
+export const theme = {
+  colors: {
+    bg: '#111111',
+    card: '#1C1C1C',
+    cardElevated: '#252525',
+    textPrimary: '#FFFFFF',
+    textMuted: '#9A9A9A',
+    accent: '#FF6B00',
+    accent2: '#FF8C38',
+    accentLight: '#FF6B0022',
+    success: '#22C55E',
+    warning: '#F59E0B',
+    danger: '#EF4444',
+    border: '#2E2E2E',
+    tabBar: '#181818',
+    inputBg: '#222222',
+  },
+  spacing: {
+    xs: 6,
+    sm: 10,
+    md: 16,
+    lg: 22,
+    xl: 30,
+  },
+  radius: {
+    sm: 8,
+    md: 12,
+    lg: 18,
+    xl: 24,
+  },
+};

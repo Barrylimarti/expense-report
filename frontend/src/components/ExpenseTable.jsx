@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react'
 
-const EXPENSE_TYPES = ['Grocery', 'Travel', 'Food', 'Dineout', 'Shopping', 'Extra', 'Investment', 'Bills']
+const EXPENSE_TYPES = ['Grocery', 'Travel', 'Food', 'Dineout', 'Shopping', 'Extra', 'Investment', 'Bills', 'Trip', 'Rent']
 
 function typeBadge(type) {
   return `badge badge-${type.toLowerCase()}`
@@ -16,6 +16,14 @@ const SORT_FIELDS = {
 
 export default function ExpenseTable({ expenses, onDelete }) {
   const [typeFilter,    setTypeFilter]    = useState('All')
+
+  // Derive unique types from actual data; predefined types first, then any custom ones
+  const availableTypes = useMemo(() => {
+    const custom = [...new Set(expenses.map(e => e.type))]
+      .filter(t => !EXPENSE_TYPES.includes(t))
+      .sort()
+    return [...EXPENSE_TYPES, ...custom]
+  }, [expenses])
   const [splitFilter,   setSplitFilter]   = useState('All')  // All | Split | Solo
   const [minAmt,        setMinAmt]        = useState('')
   const [maxAmt,        setMaxAmt]        = useState('')
@@ -99,7 +107,7 @@ export default function ExpenseTable({ expenses, onDelete }) {
             <label>Type</label>
             <select value={typeFilter} onChange={e => setTypeFilter(e.target.value)}>
               <option value="All">All types</option>
-              {EXPENSE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+              {availableTypes.map(t => <option key={t} value={t}>{t}</option>)}
             </select>
           </div>
 

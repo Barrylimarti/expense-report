@@ -30,7 +30,7 @@ app.add_middleware(
 )
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "expenses.db")
-EXPENSE_TYPES = ["Grocery", "Travel", "Food", "Dineout", "Shopping", "Extra", "Investment", "Bills"]
+EXPENSE_TYPES = ["Grocery", "Travel", "Food", "Dineout", "Shopping", "Extra", "Investment", "Bills", "Trip", "Rent"]
 SESSION_DAYS = 7
 SPLITWISE_BASE = "https://secure.splitwise.com/api/v3.0"
 
@@ -184,6 +184,7 @@ class ExpenseCreate(BaseModel):
     type: str
     split_count: int = 1
     personal_share: Optional[float] = None  # when set, overrides amount/split_count for personal_amount
+    split_title: Optional[str] = None  # used as the Splitwise expense title when syncing
     description: Optional[str] = None
     # Splitwise optional fields
     splitwise_sync: bool = False
@@ -808,8 +809,11 @@ def get_expenses(
 
 @app.post("/expenses", status_code=201)
 async def create_expense(expense: ExpenseCreate, user_id: int = Depends(get_current_user)):
-    if expense.type not in EXPENSE_TYPES:
-        raise HTTPException(400, f"type must be one of: {', '.join(EXPENSE_TYPES)}")
+    expense_type = expense.type.strip() if expense.type else ""
+    if not expense_type:
+        raise HTTPException(400, "type is required")
+    if len(expense_type) > 50:
+        raise HTTPException(400, "type must be 50 characters or fewer")
     if expense.amount <= 0:
         raise HTTPException(400, "amount must be greater than 0")
     if not (1 <= expense.split_count <= 50):
@@ -819,8 +823,8 @@ async def create_expense(expense: ExpenseCreate, user_id: int = Depends(get_curr
     except ValueError:
         raise HTTPException(400, "date must be in YYYY-MM-DD format")
 
-    split = 1 if expense.type == "Investment" else expense.split_count
-    if expense.personal_share is not None and expense.type != "Investment":
+    split = 1 if expense_type == "Investment" else expense.split_count
+    if expense.personal_share is not None and expense_type != "Investment":
         personal_amount = round(expense.personal_share, 2)
     else:
         personal_amount = round(expense.amount / split, 2)
@@ -833,7 +837,7 @@ async def create_expense(expense: ExpenseCreate, user_id: int = Depends(get_curr
         if not api_key:
             raise HTTPException(400, "Splitwise is not connected. Save your API key first.")
 
-        description = expense.description or expense.type
+        description = expense.split_title or expense.description or expense.type
         cost_str = f"{expense.amount:.2f}"
         date_iso = f"{expense.date}T00:00:00Z"
 
@@ -907,7 +911,7 @@ async def create_expense(expense: ExpenseCreate, user_id: int = Depends(get_curr
         """INSERT INTO expenses
            (user_id, date, amount, type, split_count, personal_amount, amount_to_receive, description, splitwise_expense_id)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (user_id, expense.date, expense.amount, expense.type, split,
+        (user_id, expense.date, expense.amount, expense_type, split,
          personal_amount, amount_to_receive, expense.description, splitwise_expense_id),
     )
     conn.commit()
@@ -920,15 +924,34 @@ async def create_expense(expense: ExpenseCreate, user_id: int = Depends(get_curr
 
 
 @app.delete("/expenses/{expense_id}")
-def delete_expense(expense_id: int, user_id: int = Depends(get_current_user)):
+async def delete_expense(expense_id: int, user_id: int = Depends(get_current_user)):
     conn = get_db()
     row = conn.execute(
-        "SELECT id FROM expenses WHERE id = ? AND user_id = ?", (expense_id, user_id)
+        "SELECT id, splitwise_expense_id FROM expenses WHERE id = ? AND user_id = ?", (expense_id, user_id)
     ).fetchone()
     if not row:
         conn.close()
         raise HTTPException(404, "Expense not found")
+
+    splitwise_expense_id = row["splitwise_expense_id"]
+
+    # Delete from Splitwise if this expense was synced there
+    sw_warning = None
+    if splitwise_expense_id:
+        api_key = _get_splitwise_key(user_id)
+        if api_key:
+            try:
+                resp = await _splitwise_request("POST", f"/delete_expense/{splitwise_expense_id}", api_key)
+                if not resp.is_success:
+                    sw_warning = f"Deleted locally but Splitwise deletion failed (HTTP {resp.status_code})"
+            except httpx.RequestError:
+                sw_warning = "Deleted locally but could not reach Splitwise to delete the expense"
+
     conn.execute("DELETE FROM expenses WHERE id = ? AND user_id = ?", (expense_id, user_id))
     conn.commit()
     conn.close()
-    return {"deleted": True}
+
+    result = {"deleted": True}
+    if sw_warning:
+        result["warning"] = sw_warning
+    return result

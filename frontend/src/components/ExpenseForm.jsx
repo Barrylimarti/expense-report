@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 
-const EXPENSE_TYPES = ['Grocery', 'Travel', 'Food', 'Dineout', 'Shopping', 'Extra', 'Investment', 'Bills']
+const EXPENSE_TYPES = ['Grocery', 'Travel', 'Food', 'Dineout', 'Shopping', 'Extra', 'Investment', 'Bills', 'Trip', 'Rent']
 const MAX_RECENT_GROUPS = 3
 const MAX_RECENT_FRIENDS = 5
 
@@ -99,12 +99,13 @@ export default function ExpenseForm({
       const n = swMode === 'group'
         ? swSelectedMembers.length + 1
         : swSelectedFriends.length + 1
-      const equalStr = (amount / n).toFixed(2)
-      const shares = { me: equalStr }
+      const baseShare = Math.floor(amount * 100 / n) / 100
+      const myShare = Math.round((amount - baseShare * (n - 1)) * 100) / 100
+      const shares = { me: myShare.toFixed(2) }
       if (swMode === 'group') {
-        swSelectedMembers.forEach(id => { shares[String(id)] = equalStr })
+        swSelectedMembers.forEach(id => { shares[String(id)] = baseShare.toFixed(2) })
       } else {
-        swSelectedFriends.forEach(f => { shares[String(f.id)] = equalStr })
+        swSelectedFriends.forEach(f => { shares[String(f.id)] = baseShare.toFixed(2) })
       }
       setSwUnequalShares(shares)
     }
@@ -195,10 +196,11 @@ export default function ExpenseForm({
           ]
         } else {
           const total = selectedObjs.length + 1
-          const equalShare = (amount / total).toFixed(2)
+          const baseShare = Math.floor(amount * 100 / total) / 100
+          const myEqualShare = Math.round((amount - baseShare * (total - 1)) * 100) / 100
           shares = [
-            { user_id: swSplitwiseUserId || null, paid_share: amount.toFixed(2), owed_share: equalShare },
-            ...selectedObjs.map(m => ({ user_id: m.id, paid_share: '0.00', owed_share: equalShare })),
+            { user_id: swSplitwiseUserId || null, paid_share: amount.toFixed(2), owed_share: myEqualShare.toFixed(2) },
+            ...selectedObjs.map(m => ({ user_id: m.id, paid_share: '0.00', owed_share: baseShare.toFixed(2) })),
           ]
         }
         swPayload = { splitwise_sync: true, splitwise_group_id: parseInt(swGroupId), splitwise_shares: shares }
@@ -224,15 +226,16 @@ export default function ExpenseForm({
             })),
           ]
         } else {
-          const eachOwed = (amount / friendTotalPeople).toFixed(2)
+          const baseFriendShare = Math.floor(amount * 100 / friendTotalPeople) / 100
+          const myEqualFriendShare = Math.round((amount - baseFriendShare * (friendTotalPeople - 1)) * 100) / 100
           const myPaidShare = paidAmt.toFixed(2)
           const othersTotal = amount - parseFloat(myPaidShare)
           shares = [
-            { user_id: swSplitwiseUserId || null, paid_share: myPaidShare, owed_share: eachOwed },
+            { user_id: swSplitwiseUserId || null, paid_share: myPaidShare, owed_share: myEqualFriendShare.toFixed(2) },
             ...swSelectedFriends.map(f => ({
               user_id: f.id,
               paid_share: (friendCount > 0 ? othersTotal / friendCount : 0).toFixed(2),
-              owed_share: eachOwed,
+              owed_share: baseFriendShare.toFixed(2),
             })),
           ]
         }
@@ -280,9 +283,19 @@ export default function ExpenseForm({
 
       <div className="form-group">
         <label>Expense Type</label>
-        <select name="type" value={form.type} onChange={handleChange}>
-          {EXPENSE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
-        </select>
+        <input
+          list="expense-types-datalist"
+          name="type"
+          value={form.type}
+          onChange={handleChange}
+          placeholder="Select or type a category"
+          maxLength={50}
+          autoComplete="off"
+          required
+        />
+        <datalist id="expense-types-datalist">
+          {EXPENSE_TYPES.map(t => <option key={t} value={t} />)}
+        </datalist>
       </div>
 
       <div className="form-group">

@@ -1,0 +1,15 @@
+# Node / Expo
+frontend-mobile/node_modules/
+frontend-mobile/.expo/
+frontend-mobile/dist/
+frontend-mobile/.env
+
+# Python
+backend-mobile/.venv/
+backend-mobile/__pycache__/
+backend-mobile/.pytest_cache/
+backend-mobile/.env
+
+# General
+.DS_Store
+*.log
