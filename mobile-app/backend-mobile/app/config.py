@@ -17,8 +17,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:8081"
 
     database_url: str = (
-        "mssql+pyodbc://sa:yourStrong(!)Password@localhost:1433/expense_report_mobile"
-        "?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
+        "mssql+pymssql://sa:yourStrong(!)Password@localhost:1433/expense_report_mobile"
     )
 
     session_days: int = 7
